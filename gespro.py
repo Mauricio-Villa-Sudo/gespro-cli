@@ -2481,6 +2481,35 @@ def check_fill_fields():
         assert "campo Client" in error_of(fill_fields, "demo", [("Client", "X")], True)  # de solo lectura
 
 
+def check_cli_errors():
+    """Opciones que no van juntas: main() avisa y termina con 1 antes de llamar a GesPro."""
+    from unittest import mock
+
+    cases = (
+        (["--mis-tareas", "--formato", "json"], "--formato va con --report"),
+        (["--wp", "1", "--con", "2"], "--con va con --relacionar"),
+        (["--wp", "1", "--como", "precede"], "--como va con --relacionar"),
+        (["--wp", "1", "--retraso", "2"], "--retraso va con --relacionar"),
+        (["--wp", "1", "--dias", "2"], "--dias y --cascada van con --mover"),
+        (["--wp", "1", "--campo", "Campus=Santiago"], "--campo va con --llenar-campos"),
+        (["--relacionar", "1"], "Dime con que tarea relacionarla"),
+        (["--desrelacionar", "1"], "Dime de que tarea separarla"),
+        (["--mover", "1"], "Dime cuantos dias"),
+        (["--adjuntar", "x", "informe.pdf"], "--adjuntar recibe primero el numero"),
+        (["--puntos", "1", "--hours", "2"], "--puntos solo acepta --total"),
+        (["--wp", "1", "--total", "5"], "--total y --peso van con --puntos"),
+        (["--crear", "Carrito", "--hours", "1"], "--crear no registra horas"),
+    )
+    writes = []
+    for argv, message in cases:
+        output = io.StringIO()
+        with fake_api({}, writes), mock.patch.dict(os.environ, {"GESPRO_PROJECT": "demo"}), \
+                mock.patch.object(sys, "argv", ["gespro.py", *argv]), contextlib.redirect_stdout(output):
+            assert main() == 1, argv
+        assert message in output.getvalue(), (argv, output.getvalue())
+    assert writes == []
+
+
 def self_check():
     assert iso_duration(360) == "PT6H" and iso_duration(15) == "PT15M" and iso_duration(137) == "PT2H17M"
     assert hours_from_iso("PT2H30M") == 2.5 and hours_from_iso("PT45M") == 0.75 and hours_from_iso(None) == 0
@@ -2525,6 +2554,7 @@ def self_check():
     check_planning()
     check_gantt()
     check_fill_fields()
+    check_cli_errors()
     print("autotest: todo bien")
     return 0
 
