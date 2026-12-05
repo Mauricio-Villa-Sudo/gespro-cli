@@ -2559,9 +2559,8 @@ def self_check():
     return 0
 
 
-def main():
-    parser = argparse.ArgumentParser(description="GesPro desde la terminal.")
-    group = parser.add_mutually_exclusive_group(required=True)
+def add_commands(group):
+    """Las acciones: se elige una por llamada."""
     group.add_argument("--proyectos", action="store_true", help="lista los proyectos que ve tu token")
     group.add_argument("--mis-tareas", action="store_true", help="lista tus tareas")
     group.add_argument("--mis-horas", action="store_true", help="lista tus horas registradas")
@@ -2596,6 +2595,10 @@ def main():
     group.add_argument("--llenar-campos", action="store_true",
                        help="llena sprint, repositorio y PR de cada tarea (ejecutalo dentro del repo)")
     group.add_argument("--check", action="store_true", help="prueba local, sin red")
+
+
+def add_options(parser):
+    """Los datos que acompanan a la accion."""
     parser.add_argument("--proyecto", help="identificador del proyecto (si no, GESPRO_PROJECT)")
     parser.add_argument("--tipo", help='con --crear: Task (por defecto), "User story", Epic, Bug...')
     parser.add_argument("--padre", type=int, metavar="ID", help="tarea dentro de la cual queda, ej. su historia")
@@ -2627,116 +2630,154 @@ def main():
     parser.add_argument("--campo", type=field_arg, action="append", metavar="NOMBRE=VALOR",
                         help="con --llenar-campos: un campo que va igual en todas, ej. Campus=Santiago")
     parser.add_argument("--dry-run", action="store_true", help="muestra lo que haria sin escribir")
-    args = parser.parse_args()
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description="GesPro desde la terminal.")
+    add_commands(parser.add_mutually_exclusive_group(required=True))
+    add_options(parser)
+    return parser
+
+
+# Lo devuelven las funciones run_* cuando la accion no es suya; None no sirve porque varias acciones lo devuelven.
+NOT_MINE = object()
+
+
+def check_option_pairs(args):
+    """Opciones que solo tienen sentido junto a una accion."""
+    if args.formato and not (args.report or args.mis_horas or args.horas_equipo or args.gantt):
+        raise RuntimeError("--formato va con --report, --mis-horas, --horas-equipo o --gantt.")
+    if args.con and args.relacionar is None and args.desrelacionar is None:
+        raise RuntimeError("--con va con --relacionar o --desrelacionar.")
+    if args.como and args.relacionar is None:
+        raise RuntimeError("--como va con --relacionar.")
+    if args.retraso is not None and args.relacionar is None:
+        raise RuntimeError("--retraso va con --relacionar.")
+    if (args.dias is not None or args.cascada) and args.mover is None:
+        raise RuntimeError("--dias y --cascada van con --mover.")
+
+
+def run_views(args, wanted):
+    """Acciones que solo leen."""
+    views = (
+        (args.mis_tareas, lambda: my_tasks(wanted)),
+        (args.mis_horas, lambda: my_hours(wanted, args.desde, args.formato)),
+        (args.report, lambda: report(wanted, args.formato)),
+        (args.sprint_actual, lambda: sprint_status(wanted)),
+        (args.horas_equipo, lambda: team_hours(wanted, args.desde, args.formato)),
+        (args.revisar, lambda: review_project(wanted)),
+        (args.atrasadas, lambda: late_tasks(wanted)),
+        (args.burndown, lambda: sprint_burndown(wanted, args.sprint)),
+        (args.daily, lambda: daily(wanted, args.fecha)),
+    )
+    return next((action() for chosen, action in views if chosen), NOT_MINE)
+
+
+def run_planning(args, wanted):
+    """Sprint, relaciones, fechas, adjuntos y cronometro."""
+    if args.campo and not args.llenar_campos:
+        raise RuntimeError("--campo va con --llenar-campos.")
+    if args.llenar_campos:
+        return fill_fields(wanted, args.campo or (), args.dry_run)
+    if args.cerrar_sprint is not None:
+        return close_sprint(wanted, args.cerrar_sprint, args.sprint, args.dry_run)
+    if args.crear_desde is not None:
+        return create_from_csv(wanted, args.crear_desde, args.dry_run)
+    if args.relacionar is not None:
+        if not args.con:
+            raise RuntimeError("Dime con que tarea relacionarla: --con ID.")
+        return relate(wanted, args.relacionar, args.con, args.como or "relacionada", lag=args.retraso,
+                      dry_run=args.dry_run)
+    if args.desrelacionar is not None:
+        if not args.con:
+            raise RuntimeError("Dime de que tarea separarla: --con ID.")
+        return unrelate(wanted, args.desrelacionar, args.con, args.dry_run)
+    if args.mover is not None:
+        if args.dias is None:
+            raise RuntimeError("Dime cuantos dias: --dias N (negativo para adelantarla).")
+        return move_task(wanted, args.mover, args.dias, args.cascada, args.dry_run)
+    if args.manual is not None or args.automatica is not None:
+        return set_scheduling(wanted, args.manual or args.automatica, args.manual is not None, args.dry_run)
+    if args.gantt:
+        return gantt(wanted, args.sprint, args.padre, args.formato)
+    if args.adjuntar:
+        task_id, path = args.adjuntar
+        if not task_id.isdigit():
+            raise RuntimeError(f"--adjuntar recibe primero el numero de la tarea y despues el archivo, no {task_id}.")
+        return attach(wanted, int(task_id), path, args.dry_run)
+    if args.iniciar is not None:
+        return start_timer(wanted, args.iniciar)
+    if args.parar:
+        return stop_timer(args.comment, args.dry_run)
+    return NOT_MINE
+
+
+def run_members_and_hours(args, wanted):
+    """Miembros, correcciones de horas, una tarea y busqueda."""
+    if args.miembros:
+        return list_members(wanted)
+    if args.editar_horas is not None:
+        return edit_hours(wanted, args.editar_horas, args.hours, args.fecha, args.comment, args.dry_run)
+    if args.borrar_horas is not None:
+        return delete_hours(wanted, args.borrar_horas, args.dry_run)
+    if args.ver is not None:
+        return show_task(wanted, args.ver)
+    if args.buscar is not None:
+        return search_tasks(wanted, args.buscar)
+    return NOT_MINE
+
+
+def run_updates(args, wanted):
+    """Puntos, crear tareas y cambios a tareas existentes (--wp, --commit, --en-texto)."""
+    if args.puntos is not None:
+        others = (args.hours, args.comment, args.fecha, args.sprint, args.status, args.percent is not None,
+                  args.prioridad, args.asignar, args.padre, args.estimado, args.inicio, args.fin)
+        if any(others):
+            raise RuntimeError("--puntos solo acepta --total, --peso y --dry-run. Cambia las tareas con --wp.")
+        return story_points(wanted, args.puntos, args.total, args.peso, args.dry_run)
+    if args.total or args.peso:
+        raise RuntimeError("--total y --peso van con --puntos.")
+    names = dict(sprint=args.sprint, status=args.status, priority=args.prioridad, assignee_text=args.asignar,
+                 parent=args.padre)
+    values = dict(percent=args.percent, estimate=args.estimado, start=args.inicio, due=args.fin)
+    if args.crear is not None:
+        # Ignorarlas en silencio dejaria horas sin registrar creyendo que quedaron.
+        if args.hours or args.comment or args.fecha:
+            raise RuntimeError("--crear no registra horas ni comentarios. Crea la tarea y despues usa --wp con su numero.")
+        return create_work_package(wanted, args.crear, kind=args.tipo, description=args.descripcion,
+                                   dry_run=args.dry_run, **values, **names)
+    changes = dict(day=args.fecha, dry_run=args.dry_run, **values, **names)
+    if args.commit:
+        return from_last_commit(wanted, hours=args.hours, comment=args.comment, **changes)
+    if args.en_texto is not None:
+        return update_references(wanted, args.en_texto, hours=args.hours, comment=args.comment, **changes)
+    return update_work_package(wanted, args.wp, hours=args.hours, comment=args.comment, **changes)
+
+
+def run(args):
+    if args.check:
+        return self_check()
+    if args.proyectos:
+        return list_projects()
+    check_option_pairs(args)
+    wanted = args.proyecto or read_setting("GESPRO_PROJECT")
+    for step in (run_views, run_planning, run_members_and_hours):
+        result = step(args, wanted)
+        if result is not NOT_MINE:
+            return result
+    return run_updates(args, wanted)
+
+
+def main():
+    args = build_parser().parse_args()
     # En Windows, lo que sale a un archivo o a otro programa iria en cp1252 y romperia las tildes.
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-
     try:
-        if args.check:
-            return self_check()
-        if args.proyectos:
-            return list_projects()
-        if args.formato and not (args.report or args.mis_horas or args.horas_equipo or args.gantt):
-            raise RuntimeError("--formato va con --report, --mis-horas, --horas-equipo o --gantt.")
-        if args.con and args.relacionar is None and args.desrelacionar is None:
-            raise RuntimeError("--con va con --relacionar o --desrelacionar.")
-        if args.como and args.relacionar is None:
-            raise RuntimeError("--como va con --relacionar.")
-        if args.retraso is not None and args.relacionar is None:
-            raise RuntimeError("--retraso va con --relacionar.")
-        if (args.dias is not None or args.cascada) and args.mover is None:
-            raise RuntimeError("--dias y --cascada van con --mover.")
-        wanted = args.proyecto or read_setting("GESPRO_PROJECT")
-        if args.mis_tareas:
-            return my_tasks(wanted)
-        if args.mis_horas:
-            return my_hours(wanted, args.desde, args.formato)
-        if args.report:
-            return report(wanted, args.formato)
-        if args.sprint_actual:
-            return sprint_status(wanted)
-        if args.horas_equipo:
-            return team_hours(wanted, args.desde, args.formato)
-        if args.revisar:
-            return review_project(wanted)
-        if args.atrasadas:
-            return late_tasks(wanted)
-        if args.burndown:
-            return sprint_burndown(wanted, args.sprint)
-        if args.daily:
-            return daily(wanted, args.fecha)
-        if args.campo and not args.llenar_campos:
-            raise RuntimeError("--campo va con --llenar-campos.")
-        if args.llenar_campos:
-            return fill_fields(wanted, args.campo or (), args.dry_run)
-        if args.cerrar_sprint is not None:
-            return close_sprint(wanted, args.cerrar_sprint, args.sprint, args.dry_run)
-        if args.crear_desde is not None:
-            return create_from_csv(wanted, args.crear_desde, args.dry_run)
-        if args.relacionar is not None:
-            if not args.con:
-                raise RuntimeError("Dime con que tarea relacionarla: --con ID.")
-            return relate(wanted, args.relacionar, args.con, args.como or "relacionada", lag=args.retraso,
-                          dry_run=args.dry_run)
-        if args.desrelacionar is not None:
-            if not args.con:
-                raise RuntimeError("Dime de que tarea separarla: --con ID.")
-            return unrelate(wanted, args.desrelacionar, args.con, args.dry_run)
-        if args.mover is not None:
-            if args.dias is None:
-                raise RuntimeError("Dime cuantos dias: --dias N (negativo para adelantarla).")
-            return move_task(wanted, args.mover, args.dias, args.cascada, args.dry_run)
-        if args.manual is not None or args.automatica is not None:
-            return set_scheduling(wanted, args.manual or args.automatica, args.manual is not None, args.dry_run)
-        if args.gantt:
-            return gantt(wanted, args.sprint, args.padre, args.formato)
-        if args.adjuntar:
-            task_id, path = args.adjuntar
-            if not task_id.isdigit():
-                raise RuntimeError(f"--adjuntar recibe primero el numero de la tarea y despues el archivo, no {task_id}.")
-            return attach(wanted, int(task_id), path, args.dry_run)
-        if args.iniciar is not None:
-            return start_timer(wanted, args.iniciar)
-        if args.parar:
-            return stop_timer(args.comment, args.dry_run)
-        if args.miembros:
-            return list_members(wanted)
-        if args.editar_horas is not None:
-            return edit_hours(wanted, args.editar_horas, args.hours, args.fecha, args.comment, args.dry_run)
-        if args.borrar_horas is not None:
-            return delete_hours(wanted, args.borrar_horas, args.dry_run)
-        if args.ver is not None:
-            return show_task(wanted, args.ver)
-        if args.buscar is not None:
-            return search_tasks(wanted, args.buscar)
-        if args.puntos is not None:
-            others = (args.hours, args.comment, args.fecha, args.sprint, args.status, args.percent is not None,
-                      args.prioridad, args.asignar, args.padre, args.estimado, args.inicio, args.fin)
-            if any(others):
-                raise RuntimeError("--puntos solo acepta --total, --peso y --dry-run. Cambia las tareas con --wp.")
-            return story_points(wanted, args.puntos, args.total, args.peso, args.dry_run)
-        if args.total or args.peso:
-            raise RuntimeError("--total y --peso van con --puntos.")
-        names = dict(sprint=args.sprint, status=args.status, priority=args.prioridad, assignee_text=args.asignar,
-                     parent=args.padre)
-        values = dict(percent=args.percent, estimate=args.estimado, start=args.inicio, due=args.fin)
-        if args.crear is not None:
-            # Ignorarlas en silencio dejaria horas sin registrar creyendo que quedaron.
-            if args.hours or args.comment or args.fecha:
-                raise RuntimeError("--crear no registra horas ni comentarios. Crea la tarea y despues usa --wp con su numero.")
-            return create_work_package(wanted, args.crear, kind=args.tipo, description=args.descripcion,
-                                       dry_run=args.dry_run, **values, **names)
-        changes = dict(day=args.fecha, dry_run=args.dry_run, **values, **names)
-        if args.commit:
-            return from_last_commit(wanted, hours=args.hours, comment=args.comment, **changes)
-        if args.en_texto is not None:
-            return update_references(wanted, args.en_texto, hours=args.hours, comment=args.comment, **changes)
-        return update_work_package(wanted, args.wp, hours=args.hours, comment=args.comment, **changes)
+        return run(args)
     except (RuntimeError, KeyError, ValueError) as error:
         print(f"Error: {error}")
         return 1
-
 
 if __name__ == "__main__":
     sys.exit(main())
