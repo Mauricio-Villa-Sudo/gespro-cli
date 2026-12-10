@@ -1,0 +1,3 @@
+# LF everywhere: ejemplos/post-commit is a shell hook and breaks with CRLF on Linux and macOS.
+* text=auto eol=lf
+*.png binary
