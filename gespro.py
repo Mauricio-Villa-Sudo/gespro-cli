@@ -324,7 +324,8 @@ def already_noted(token, work_package_id, tag):
     activities = elements(request("GET", f"/api/v3/work_packages/{work_package_id}/activities", token))
     if any(tag in ((a.get("comment") or {}).get("raw") or "") for a in activities):
         return True
-    path = with_filters("/api/v3/time_entries", [{"entity_id": {"operator": "=", "values": [str(work_package_id)]}}], pageSize=500)
+    entity = {"entity_id": {"operator": "=", "values": [str(work_package_id)]}}
+    path = with_filters("/api/v3/time_entries", [entity], pageSize=500)
     return any(tag in ((e.get("comment") or {}).get("raw") or "") for e in elements(request("GET", path, token)))
 
 
@@ -551,16 +552,19 @@ def sprint_status(wanted):
                 and i["_links"]["status"]["href"] not in closed]
         print(f"\nTus tareas abiertas: {len(mine)}")
         for item in mine:
-            print(f"  #{item['id']:<5} {item['_links']['status']['title'][:12]:<12} {item.get('percentageDone') or 0:>3}%  {item['subject'][:60]}")
+            print(f"  #{item['id']:<5} {item['_links']['status']['title'][:12]:<12} "
+                  f"{item.get('percentageDone') or 0:>3}%  {item['subject'][:60]}")
     else:
         print("No hay sprints con fechas por delante.")
     if ended:
-        filters = [{"version": {"operator": "=", "values": [str(v["id"]) for v in ended]}}, {"status": {"operator": "o", "values": []}}]
+        filters = [{"version": {"operator": "=", "values": [str(v["id"]) for v in ended]}},
+                   {"status": {"operator": "o", "values": []}}]
         left_over = elements(request("GET", with_filters(tasks_path, filters, pageSize=500), token))
         print(f"\nSiguen abiertas de sprints que ya terminaron: {len(left_over)}")
         for item in left_over:
             who = (item["_links"].get("assignee") or {}).get("title") or "SIN ASIGNAR"
-            print(f"  #{item['id']:<5} {item['_links']['version']['title'][:10]:<10} {item['_links']['status']['title'][:12]:<12} "
+            links = item["_links"]
+            print(f"  #{item['id']:<5} {links['version']['title'][:10]:<10} {links['status']['title'][:12]:<12} "
                   f"{who[:22]:<22} {item['subject'][:40]}")
     return 0
 
@@ -692,7 +696,7 @@ def sync_board(token, grid, wp_id, target, dry_run):
         if widget.get("identifier") != "work_package_query" or not query_id:
             continue
         # El queryId sale del JSON del tablero y va a la ruta: solo un entero.
-        if not (type(query_id) is int or isinstance(query_id, str) and query_id.isascii() and query_id.isdigit()):
+        if not (type(query_id) is int or (isinstance(query_id, str) and query_id.isascii() and query_id.isdigit())):
             continue
         query = request("GET", f"/api/v3/queries/{query_id}?pageSize={BOARD_PAGE_SIZE}", token)
         inside = any(item["id"] == wp_id for item in elements(query["_embedded"]["results"]))
@@ -1315,7 +1319,7 @@ def pull_requests_by_task(prs):
             continue
         ids = set(references(f"{pr['title']}\n{pr.get('body') or ''}"))
         ids.update(int(n) for n in re.findall(r"(?:^|/)task/(\d+)", pr.get("headRefName") or ""))
-        found.update({task_id: pr["url"] for task_id in ids})
+        found.update(dict.fromkeys(ids, pr["url"]))
     return found
 
 
@@ -1709,7 +1713,7 @@ def multipart(file_name, data):
     body = (f'--{boundary}\r\nContent-Disposition: form-data; name="metadata"\r\n'
             f"Content-Type: application/json\r\n\r\n{metadata}\r\n"
             f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{safe}"\r\n'
-            f"Content-Type: {mime}\r\n\r\n").encode("utf-8") + data + f"\r\n--{boundary}--\r\n".encode("ascii")
+            f"Content-Type: {mime}\r\n\r\n").encode() + data + f"\r\n--{boundary}--\r\n".encode("ascii")
     return body, f"multipart/form-data; boundary={boundary}"
 
 
@@ -1857,11 +1861,8 @@ def member(user_id, name, role="Developer"):
     return {"_links": {"principal": {"title": name, "href": f"/api/v3/users/{user_id}"}, "roles": [{"title": role}]}}
 
 
-def check_api_flows():
-    """Los flujos que hablan con GesPro y con Git, con respuestas fijas en vez de la red."""
-    from unittest import mock
-
-    here = sys.modules[__name__]
+def check_board_sync():
+    """Un cambio de sprint y estado mueve la tarjeta entre tableros, con respuestas fijas en vez de la red."""
     work_package = {"id": 620, "lockVersion": 3, "subject": "Carrito",
                     "_links": {"project": {"href": "/api/v3/projects/7"}, "priority": {"title": "Normal"},
                                "version": {"title": "Sprint 1"}, "status": {"title": "New"}}}
@@ -1895,6 +1896,12 @@ def check_api_flows():
                           ("PATCH", "/api/v3/queries/21/order", {"delta": {"620": 0}})]
     assert board_key("REVIEW /QA") == board_key("Review/QA") == BOARD_COLUMNS["in review"]
 
+
+def check_api_errors():
+    """Errores de la API y de la red, commits de un rebase y gespro.env con BOM."""
+    from unittest import mock
+
+    here = sys.modules[__name__]
     for code, expected in ((404, "no ve el proyecto"), (403, "no ve el proyecto"), (401, "HTTP 401")):
         failure = RuntimeError(f"GET /api/v3/projects/demo -> HTTP {code}: ...")
         with mock.patch.object(here, "request", side_effect=failure):
@@ -1918,19 +1925,27 @@ def check_api_flows():
             assert read_setting("GESPRO_CHECK") == "abc"
 
 
-def check_new_commands():
-    """--crear, --editar-horas y --borrar-horas, con respuestas fijas en vez de la red."""
-    from unittest import mock
+def check_api_flows():
+    """Los flujos que hablan con GesPro y con Git, con respuestas fijas en vez de la red."""
+    check_board_sync()
+    check_api_errors()
 
-    def entry(user_id, project_id=7):
-        return {"id": 372, "spentOn": "2026-09-29", "hours": "PT2H", "comment": {"raw": "Carrito"},
-                "_links": {"user": {"href": f"/api/v3/users/{user_id}"}, "project": {"href": f"/api/v3/projects/{project_id}"},
-                           "entity": {"href": "/api/v3/work_packages/620"}}}
 
-    def reply(method, payload):
-        return {**entry(43), **(payload or {}), "subject": (payload or {}).get("subject")}
+def time_entry(user_id, project_id=7):
+    """Un registro de horas de #620, para --check."""
+    return {"id": 372, "spentOn": "2026-09-29", "hours": "PT2H", "comment": {"raw": "Carrito"},
+            "_links": {"user": {"href": f"/api/v3/users/{user_id}"}, "project": {"href": f"/api/v3/projects/{project_id}"},
+                       "entity": {"href": "/api/v3/work_packages/620"}}}
 
-    pages = {
+
+def time_entry_reply(method, payload):
+    """Lo que responde GesPro al crear o cambiar algo en los checks de --crear y de horas."""
+    return {**time_entry(43), **(payload or {}), "subject": (payload or {}).get("subject")}
+
+
+def new_commands_pages():
+    """Respuestas fijas para --crear, --editar-horas y --borrar-horas."""
+    return {
         "/api/v3/projects/demo": {"id": 7},
         "/api/v3/users/me": {"name": "YO", "_links": {"self": {"href": "/api/v3/users/43"}}},
         "/api/v3/projects/7/types": {"_embedded": {"elements": [{"id": 1, "name": "Task"}]}},
@@ -1939,14 +1954,16 @@ def check_new_commands():
         "/api/v3/projects/7/work_packages": {"_embedded": {"elements": [
             {"id": 600, "subject": "Planning", "_links": {"assignee": {"href": "/api/v3/users/9"}}},
             {"id": 601, "subject": "Login", "_links": {"assignee": {"href": "/api/v3/users/43"}}}]}},
-        "/api/v3/time_entries/372": entry(43),
-        "/api/v3/time_entries/373": entry(44),
-        "/api/v3/time_entries/374": entry(43, project_id=8),
+        "/api/v3/time_entries/372": time_entry(43),
+        "/api/v3/time_entries/373": time_entry(44),
+        "/api/v3/time_entries/374": time_entry(43, project_id=8),
     }
+
+
+def check_create_command():
+    """--crear no duplica tareas y asigna a quien corresponde."""
     writes = []
-    terminal = mock.Mock(**{"isatty.return_value": False})
-    with fake_api(pages, writes, reply), mock.patch.object(sys, "stdin", terminal), \
-            contextlib.redirect_stdout(io.StringIO()):
+    with fake_api(new_commands_pages(), writes, time_entry_reply), contextlib.redirect_stdout(io.StringIO()):
         # El mismo asunto con otra persona es otra tarea; con la misma persona, ya existe. Sin --asignar es tuya.
         create_work_package("demo", "planning", parent=533, assignee_text="tomas")
         create_work_package("demo", "Planning", assignee_text="camila")
@@ -1956,7 +1973,17 @@ def check_new_commands():
         assert set(writes[0][2]["_links"]) == {"type", "parent", "assignee"}
         assert writes[0][2]["_links"]["assignee"] == {"href": "/api/v3/users/8"}
         assert writes[1][2]["_links"]["assignee"] == {"href": "/api/v3/users/43"}
-        writes.clear()
+        assert "asunto" in error_of(create_work_package, "demo", "  ")
+
+
+def check_hours_commands():
+    """--editar-horas y --borrar-horas: solo las tuyas, y en una terminal pide confirmar."""
+    from unittest import mock
+
+    writes = []
+    terminal = mock.Mock(**{"isatty.return_value": False})
+    with fake_api(new_commands_pages(), writes, time_entry_reply), mock.patch.object(sys, "stdin", terminal), \
+            contextlib.redirect_stdout(io.StringIO()):
         edit_hours("demo", 372, hours=1.5, day="2026-09-28")
         delete_hours("demo", 372)
         assert writes == [("PATCH", "/api/v3/time_entries/372", {"hours": "PT1H30M", "spentOn": "2026-09-28"}),
@@ -1976,8 +2003,13 @@ def check_new_commands():
         edit_hours("demo", 372, hours=1.0, dry_run=True)
         delete_hours("demo", 372, dry_run=True)
         assert "Dime que cambiar" in error_of(edit_hours, "demo", 372)
-        assert "asunto" in error_of(create_work_package, "demo", "  ")
         assert writes == []
+
+
+def check_new_commands():
+    """--crear, --editar-horas y --borrar-horas, con respuestas fijas en vez de la red."""
+    check_create_command()
+    check_hours_commands()
 
 
 def check_team_views():
@@ -2027,8 +2059,8 @@ def check_team_views():
     assert "Sin horas en estas fechas: P3\n" in text  # P4 es docente
 
 
-def check_story_points():
-    """El reparto de --puntos y su escritura, con respuestas fijas en vez de la red."""
+def check_points_split():
+    """El reparto de puntos entre tareas segun sus horas."""
     parts, step = split_points(8, [9, 11, 8, 8, 18, 11, 7, 4])
     assert sum(parts) == 8 and step == 0.5 and parts[4] == 2
     assert split_points(3, [13, 12, 7]) == ([1.5, 1.0, 0.5], 0.5)
@@ -2048,7 +2080,10 @@ def check_story_points():
     for bad in ("540", "x=2", "540=-1", "540=nan", "540=inf"):
         error_of(weight_arg, bad, error=argparse.ArgumentTypeError)
 
-    pair = [{"id": 540, "subject": "S2 · Carrito"}, {"id": 541, "subject": "Pago"}]
+
+def check_points_block():
+    """La tabla de puntos en la descripcion de la historia se reemplaza sin tocar lo que escribio el equipo."""
+    pair =[{"id": 540, "subject": "S2 · Carrito"}, {"id": 541, "subject": "Pago"}]
     first, second = points_block(pair, [1.5, 0.5], [75, 25], 0.5), points_block(pair, [1.25, 0.75], [62, 38], 0.25)
     assert "| #540 Carrito | 1,5 | 75% |" in first  # sin el prefijo de sprint
     once = with_points_block("Como usuario quiero pagar.", first)
@@ -2068,6 +2103,9 @@ def check_story_points():
     assert with_points_block(empty, second) == f"Intro.\n\n{table}\n\n{sentence}\n\nTodavia no tiene tareas."
     assert with_points_block("Intro.\n\n" + POINTS_HEADER, second) == f"Intro.\n\n{table}\n\n{sentence}"
 
+
+def check_points_command():
+    """--puntos contra la API falsa: validaciones, --dry-run y la escritura."""
     def task(task_id, estimated, subject="Tarea"):
         return {"id": task_id, "subject": subject, "estimatedTime": estimated}
 
@@ -2089,13 +2127,19 @@ def check_story_points():
     payload = writes[0][2]
     assert payload["storyPoints"] == 3 and payload["lockVersion"] == 2
     raw = payload["description"]["raw"]
-    assert raw.startswith("Texto.\n\n**Puntos por tarea**") and "| #535 A / B | 2 | 67% |" in raw and "| #536 Tarea | 1 | 33% |" in raw
+    assert raw.startswith("Texto.\n\n**Puntos por tarea**")
+    assert "| #535 A / B | 2 | 67% |" in raw and "| #536 Tarea | 1 | 33% |" in raw
 
 
-def check_more_commands():
-    """--estimado, --inicio, --fin, --buscar y --ver, con respuestas fijas en vez de la red."""
-    from unittest import mock
+def check_story_points():
+    """El reparto de --puntos y su escritura, con respuestas fijas en vez de la red."""
+    check_points_split()
+    check_points_block()
+    check_points_command()
 
+
+def check_value_args():
+    """Los valores de --estimado, --inicio y --fin, antes de llamar a GesPro."""
     assert day_arg("2099-01-01") == "2099-01-01" and estimate_arg("40") == 40 and estimate_arg("1,5") == 1.5
     for bad in ("0", "-1", "nan", "inf", "0,005"):
         error_of(estimate_arg, bad, error=argparse.ArgumentTypeError)
@@ -2103,6 +2147,12 @@ def check_more_commands():
     assert value_fields(None, None, None, "2026-10-14", milestone=True)[0] == {"date": "2026-10-14"}
     assert "una sola fecha" in error_of(value_fields, None, None, "2026-10-09", "2026-10-14", True)
 
+
+def check_more_commands():
+    """--estimado, --inicio, --fin, --buscar y --ver, con respuestas fijas en vez de la red."""
+    from unittest import mock
+
+    check_value_args()
     me_link = {"href": "/api/v3/users/43"}
     task = {"id": 620, "lockVersion": 1, "subject": "Página integradora", "percentageDone": 0, "estimatedTime": "PT3H",
             "description": {"raw": "Primera linea."},
@@ -2149,32 +2199,30 @@ def check_more_commands():
         assert main() == 0
 
 
-def check_planning():
-    """--revisar, --atrasadas, --burndown, --daily, --cerrar-sprint, --crear-desde, --relacionar, --adjuntar,
-    --formato y el cronometro, con respuestas fijas en vez de la red."""
-    from unittest import mock
+def planning_task(task_id, kind="Task", status=1, **fields):
+    """Una tarea de GesPro para los checks de planificacion."""
+    links = {"type": {"title": kind}, "status": {"href": f"/api/v3/statuses/{status}", "title": "In progress"},
+             "project": {"href": "/api/v3/projects/7"}, "parent": {"href": "/api/v3/work_packages/1"},
+             "assignee": {"href": "/api/v3/users/43", "title": "YO"}, "version": {"href": "/api/v3/versions/3"},
+             "priority": {"title": "Normal"}}
+    links.update(fields.pop("links", {}))
+    return {"id": task_id, "lockVersion": 1, "subject": f"Tarea {task_id}", "estimatedTime": "PT2H",
+            "spentTime": "PT1H", "_links": links, **fields}
 
-    here = sys.modules[__name__]
 
-    def task(task_id, kind="Task", status=1, **fields):
-        links = {"type": {"title": kind}, "status": {"href": f"/api/v3/statuses/{status}", "title": "In progress"},
-                 "project": {"href": "/api/v3/projects/7"}, "parent": {"href": "/api/v3/work_packages/1"},
-                 "assignee": {"href": "/api/v3/users/43", "title": "YO"}, "version": {"href": "/api/v3/versions/3"},
-                 "priority": {"title": "Normal"}}
-        links.update(fields.pop("links", {}))
-        return {"id": task_id, "lockVersion": 1, "subject": f"Tarea {task_id}", "estimatedTime": "PT2H",
-                "spentTime": "PT1H", "_links": links, **fields}
-
+def check_planning_rules():
+    """--revisar, --atrasadas, --burndown, CSV, adjuntos y --formato sin pasar por la API."""
     closed = {"/api/v3/statuses/7"}
-    tasks = [task(1, "Epic", links={"parent": {"href": None}}), task(2, "User story", storyPoints=None),
-             task(3, links={"parent": {"href": None}, "assignee": {"href": None}}),
-             task(4, estimatedTime=None, links={"version": {"href": None}}), task(5, status=7, spentTime="PT0S"),
-             task(6)]
+    tasks = [planning_task(1, "Epic", links={"parent": {"href": None}}), planning_task(2, "User story", storyPoints=None),
+             planning_task(3, links={"parent": {"href": None}, "assignee": {"href": None}}),
+             planning_task(4, estimatedTime=None, links={"version": {"href": None}}),
+             planning_task(5, status=7, spentTime="PT0S"), planning_task(6)]
     problems = {label.split(" (")[0]: [t["id"] for t in found] for label, found in project_problems(tasks, closed).items()}
     assert problems == {"historias sin puntos": [2], "sin padre": [3], "abiertas sin asignar": [3],
                         "abiertas sin horas estimadas": [4], "abiertas sin sprint": [4], "cerradas sin horas registradas": [5]}
-    dated = [task(7, dueDate="2026-10-01"), task(8, dueDate="2026-10-09"), task(9, status=7, dueDate="2026-09-01"),
-             task(10, date="2026-10-02")]  # un hito vencido tambien cuenta
+    # #10 es un hito: un hito vencido tambien cuenta.
+    dated = [planning_task(7, dueDate="2026-10-01"), planning_task(8, dueDate="2026-10-09"),
+             planning_task(9, status=7, dueDate="2026-09-01"), planning_task(10, date="2026-10-02")]
     assert [t["id"] for t in overdue(dated, closed, "2026-10-09")] == [7, 10]
     days = burndown("2026-10-05", "2026-10-07", 10, {"2026-10-05": 4, "2026-10-04": 99}, "2026-10-06")
     assert days == [("2026-10-05", 6, 10), ("2026-10-06", 6, 5), ("2026-10-07", None, 0)]
@@ -2211,11 +2259,14 @@ def check_planning():
         assert sync_board("x", bad_board, 620, "to do", False) is False
     assert writes == []
 
+
+def planning_pages():
+    """Respuestas fijas para los comandos de planificacion y el cronometro."""
     me_link = {"href": "/api/v3/users/43"}
-    sprint_tasks = [task(10), task(11, status=7), task(12, "User story")]
+    sprint_tasks = [planning_task(10), planning_task(11, status=7), planning_task(12, "User story")]
     entry = {"id": 1, "spentOn": "2026-10-08", "hours": "PT1H30M", "comment": {"raw": "Login listo"},
              "_links": {"user": {"title": "YO"}, "entity": {"href": "/api/v3/work_packages/10", "title": "Tarea 10"}}}
-    pages = {
+    return {
         "/api/v3/projects/demo": {"id": 7, "name": "Demo"},
         "/api/v3/grids": {"_embedded": {"elements": []}},
         "/api/v3/users/me": {"name": "YO", "_links": {"self": me_link}},
@@ -2226,13 +2277,17 @@ def check_planning():
             {"id": 4, "name": "Sprint 4", "startDate": "2026-10-22", "endDate": "2026-11-04"}]}},
         "/api/v3/projects/7/types": {"_embedded": {"elements": [{"id": 1, "name": "Task"}]}},
         "/api/v3/projects/7/work_packages": {"_embedded": {"elements": sprint_tasks}},
-        "/api/v3/work_packages/10": task(10), "/api/v3/work_packages/11": task(11),
+        "/api/v3/work_packages/10": planning_task(10), "/api/v3/work_packages/11": planning_task(11),
         "/api/v3/time_entries": {"_embedded": {"elements": [entry]}},
         "/api/v3/memberships": {"_embedded": {"elements": [member(43, "YO")]}},
     }
+
+
+def check_planning_commands():
+    """Los comandos de planificacion contra la API falsa."""
     writes, output = [], io.StringIO()
-    with tempfile.TemporaryDirectory() as folder, fake_api(pages, writes, lambda m, p: {"id": 900, "subject": "x"}), \
-            mock.patch.object(here, "TIMER_FILE", os.path.join(folder, "cronometro.json")), \
+    with tempfile.TemporaryDirectory() as folder, \
+            fake_api(planning_pages(), writes, lambda m, p: {"id": 900, "subject": "x"}), \
             contextlib.redirect_stdout(output):
         review_project("demo")
         late_tasks("demo")
@@ -2258,7 +2313,21 @@ def check_planning():
         attach("demo", 10, path)
         assert writes[0][1] == "/api/v3/work_packages/10/attachments" and writes[0][2][1].startswith("multipart/form-data")
         assert "No existe el archivo" in error_of(attach, "demo", 10, os.path.join(folder, "nada.png"))
-        writes.clear()
+    text = output.getvalue()
+    assert "== 1 historias sin puntos" in text and "0 tareas abiertas con la fecha" in text
+    assert "Sprint 3: 4 h estimadas en 2 tareas" in text  # la historia no suma: sus horas son las de sus tareas
+    assert "- #10 Tarea 10: Login listo (1,5 h)" in text and '"persona": "YO"' in text
+
+
+def check_timer():
+    """--iniciar y --detener: el cronometro registra las horas y borra su archivo."""
+    from unittest import mock
+
+    here = sys.modules[__name__]
+    writes = []
+    with tempfile.TemporaryDirectory() as folder, fake_api(planning_pages(), writes, lambda m, p: {"id": 900}), \
+            mock.patch.object(here, "TIMER_FILE", os.path.join(folder, "cronometro.json")), \
+            contextlib.redirect_stdout(io.StringIO()):
         start_timer("demo", 10)
         assert "Ya corre el cronometro de #10" in error_of(start_timer, "demo", 11)
         started = (datetime.datetime.now() - datetime.timedelta(minutes=90)).replace(microsecond=0)
@@ -2270,14 +2339,18 @@ def check_planning():
         assert [w[1] for w in writes] == ["/api/v3/time_entries", "/api/v3/work_packages/10/activities"]
         assert writes[0][2]["hours"] == "PT1H30M" and not os.path.exists(here.TIMER_FILE)
         assert "No hay cronometro" in error_of(stop_timer)
-    text = output.getvalue()
-    assert "== 1 historias sin puntos" in text and "0 tareas abiertas con la fecha" in text
-    assert "Sprint 3: 4 h estimadas en 2 tareas" in text  # la historia no suma: sus horas son las de sus tareas
-    assert "- #10 Tarea 10: Login listo (1,5 h)" in text and '"persona": "YO"' in text
 
 
-def check_gantt():
-    """--mover, --retraso, --desrelacionar, --manual/--automatica y --gantt contra la API falsa."""
+def check_planning():
+    """--revisar, --atrasadas, --burndown, --daily, --cerrar-sprint, --crear-desde, --relacionar, --adjuntar,
+    --formato y el cronometro, con respuestas fijas en vez de la red."""
+    check_planning_rules()
+    check_planning_commands()
+    check_timer()
+
+
+def check_gantt_dates():
+    """Dias habiles, feriados y los argumentos de fechas."""
     # Martes menos 3 dias habiles es el jueves anterior; del miercoles 30 de diciembre, 5 saltan el fin de semana.
     assert shift_day("2026-10-13", -3, WEEKEND) == "2026-10-08" and shift_day("2026-12-30", 5, WEEKEND) == "2027-01-06"
     assert shift_day("2026-10-16", 1, WEEKEND) == "2026-10-19" and shift_day("2026-10-13", -3) == "2026-10-10"
@@ -2289,6 +2362,9 @@ def check_gantt():
     for bad in ("-1", "1,5", "dos"):
         error_of(lag_arg, bad, error=argparse.ArgumentTypeError)
 
+
+def gantt_fixture():
+    """Tareas #20 a #26 con sus relaciones y la API falsa que las sirve. Devuelve (task, api, pages, dates)."""
     def task(task_id, start=None, due=None, **fields):
         return {"id": task_id, "lockVersion": 1, "subject": f"Tarea {task_id}", "startDate": start, "dueDate": due,
                 "duration": "P3D" if start else None, "scheduleManually": True,
@@ -2332,7 +2408,14 @@ def check_gantt():
                 **{f"/api/v3/work_packages/{n}": t for n, t in current.items()}}
 
     pages = api()
-    dates = lambda write: (write[1].rsplit("/", 1)[1], write[2].get("startDate") or write[2].get("dueDate"))
+    def dates(write):
+        return write[1].rsplit("/", 1)[1], write[2].get("startDate") or write[2].get("dueDate")
+    return task, api, pages, dates
+
+
+def check_gantt_commands():
+    """--mover, --relacionar con retraso, --desrelacionar, --manual/--automatica y --gantt."""
+    _, _, pages, dates = gantt_fixture()
     writes, output = [], io.StringIO()
     with fake_api(pages, writes), contextlib.redirect_stdout(output):
         move_task("demo", 20, 2, cascade=True)
@@ -2375,6 +2458,10 @@ def check_gantt():
                            "dias": "", "despues de": "", "hito": True}
         assert rows[4]["despues de"] == "#21" and rows[1]["despues de"] == ""
 
+
+def check_gantt_cascade():
+    """Cascada con tareas automaticas y feriados de GesPro."""
+    task, api, _, dates = gantt_fixture()
     # Una sucesora con programacion automatica la corre GesPro; la que viene despues de ella, si es manual, no.
     auto = task(21, "2026-10-19", "2026-10-21", scheduleManually=False)
     writes = []
@@ -2394,6 +2481,10 @@ def check_gantt():
         move_task("demo", 20, 2)
     assert [dates(w) for w in writes] == [("20", "2026-10-16")]
 
+
+def check_gantt_failures():
+    """Sin calendario, otro proyecto, dias corridos y errores a mitad de la cascada."""
+    task, api, pages, dates = gantt_fixture()
     # Si GesPro no entrega el calendario, cuenta de lunes a viernes y lo dice.
     def no_calendar(path):
         raise RuntimeError("GET /api/v3/days/week -> HTTP 404: no existe")
@@ -2429,6 +2520,14 @@ def check_gantt():
         message = error_of(move_task, "demo", 20, 2, True)
         assert "HTTP 403" in message and "Ya movi #20." in message and [dates(w)[0] for w in writes] == ["20", "21"]
         assert "HTTP 422" in error_of(relate, "demo", 20, 22, "precede", 9)
+
+
+def check_gantt():
+    """--mover, --retraso, --desrelacionar, --manual/--automatica y --gantt contra la API falsa."""
+    check_gantt_dates()
+    check_gantt_commands()
+    check_gantt_cascade()
+    check_gantt_failures()
 
 
 def check_fill_fields():
@@ -2481,6 +2580,35 @@ def check_fill_fields():
         assert "campo Client" in error_of(fill_fields, "demo", [("Client", "X")], True)  # de solo lectura
 
 
+def check_cli_errors():
+    """Opciones que no van juntas: main() avisa y termina con 1 antes de llamar a GesPro."""
+    from unittest import mock
+
+    cases = (
+        (["--mis-tareas", "--formato", "json"], "--formato va con --report"),
+        (["--wp", "1", "--con", "2"], "--con va con --relacionar"),
+        (["--wp", "1", "--como", "precede"], "--como va con --relacionar"),
+        (["--wp", "1", "--retraso", "2"], "--retraso va con --relacionar"),
+        (["--wp", "1", "--dias", "2"], "--dias y --cascada van con --mover"),
+        (["--wp", "1", "--campo", "Campus=Santiago"], "--campo va con --llenar-campos"),
+        (["--relacionar", "1"], "Dime con que tarea relacionarla"),
+        (["--desrelacionar", "1"], "Dime de que tarea separarla"),
+        (["--mover", "1"], "Dime cuantos dias"),
+        (["--adjuntar", "x", "informe.pdf"], "--adjuntar recibe primero el numero"),
+        (["--puntos", "1", "--hours", "2"], "--puntos solo acepta --total"),
+        (["--wp", "1", "--total", "5"], "--total y --peso van con --puntos"),
+        (["--crear", "Carrito", "--hours", "1"], "--crear no registra horas"),
+    )
+    writes = []
+    for argv, message in cases:
+        output = io.StringIO()
+        with fake_api({}, writes), mock.patch.dict(os.environ, {"GESPRO_PROJECT": "demo"}), \
+                mock.patch.object(sys, "argv", ["gespro.py", *argv]), contextlib.redirect_stdout(output):
+            assert main() == 1, argv
+        assert message in output.getvalue(), (argv, output.getvalue())
+    assert writes == []
+
+
 def self_check():
     assert iso_duration(360) == "PT6H" and iso_duration(15) == "PT15M" and iso_duration(137) == "PT2H17M"
     assert hours_from_iso("PT2H30M") == 2.5 and hours_from_iso("PT45M") == 0.75 and hours_from_iso(None) == 0
@@ -2525,13 +2653,13 @@ def self_check():
     check_planning()
     check_gantt()
     check_fill_fields()
+    check_cli_errors()
     print("autotest: todo bien")
     return 0
 
 
-def main():
-    parser = argparse.ArgumentParser(description="GesPro desde la terminal.")
-    group = parser.add_mutually_exclusive_group(required=True)
+def add_commands(group):
+    """Las acciones: se elige una por llamada."""
     group.add_argument("--proyectos", action="store_true", help="lista los proyectos que ve tu token")
     group.add_argument("--mis-tareas", action="store_true", help="lista tus tareas")
     group.add_argument("--mis-horas", action="store_true", help="lista tus horas registradas")
@@ -2548,7 +2676,8 @@ def main():
     group.add_argument("--puntos", type=int, metavar="ID", help="reparte los puntos de esa historia entre sus tareas")
     group.add_argument("--ver", type=int, metavar="ID", help="todo lo de una tarea: datos, tareas dentro y comentarios")
     group.add_argument("--buscar", metavar="TEXTO", help="tareas con ese texto en el asunto, sin importar tildes")
-    group.add_argument("--revisar", action="store_true", help="tareas sin padre, sin asignar, sin estimado, sin sprint o sin horas")
+    group.add_argument("--revisar", action="store_true",
+                       help="tareas sin padre, sin asignar, sin estimado, sin sprint o sin horas")
     group.add_argument("--atrasadas", action="store_true", help="tareas abiertas con la fecha de termino vencida")
     group.add_argument("--burndown", action="store_true", help="horas que faltan en el sprint, dia a dia")
     group.add_argument("--daily", action="store_true", help="texto del standup con tus horas del dia habil anterior")
@@ -2566,6 +2695,10 @@ def main():
     group.add_argument("--llenar-campos", action="store_true",
                        help="llena sprint, repositorio y PR de cada tarea (ejecutalo dentro del repo)")
     group.add_argument("--check", action="store_true", help="prueba local, sin red")
+
+
+def add_options(parser):
+    """Los datos que acompanan a la accion."""
     parser.add_argument("--proyecto", help="identificador del proyecto (si no, GESPRO_PROJECT)")
     parser.add_argument("--tipo", help='con --crear: Task (por defecto), "User story", Epic, Bug...')
     parser.add_argument("--padre", type=int, metavar="ID", help="tarea dentro de la cual queda, ej. su historia")
@@ -2590,123 +2723,162 @@ def main():
                         help="con --relacionar: tipo de relacion (por defecto, relacionada)")
     parser.add_argument("--retraso", type=lag_arg, metavar="DIAS",
                         help="con --relacionar y --como precede o sigue: dias entre una tarea y la otra")
-    parser.add_argument("--dias", type=int, metavar="N", help="con --mover: dias habiles a correr la tarea (negativo, hacia atras)")
+    parser.add_argument("--dias", type=int, metavar="N",
+                        help="con --mover: dias habiles a correr la tarea (negativo, hacia atras)")
     parser.add_argument("--cascada", action="store_true", help="con --mover: corre tambien las tareas que la siguen")
     parser.add_argument("--formato", choices=("json", "csv"),
                         help="con --report, --mis-horas, --horas-equipo o --gantt: salida en JSON o CSV")
     parser.add_argument("--campo", type=field_arg, action="append", metavar="NOMBRE=VALOR",
                         help="con --llenar-campos: un campo que va igual en todas, ej. Campus=Santiago")
     parser.add_argument("--dry-run", action="store_true", help="muestra lo que haria sin escribir")
-    args = parser.parse_args()
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description="GesPro desde la terminal.")
+    add_commands(parser.add_mutually_exclusive_group(required=True))
+    add_options(parser)
+    return parser
+
+
+# Lo devuelven las funciones run_* cuando la accion no es suya; None no sirve porque varias acciones lo devuelven.
+NOT_MINE = object()
+
+
+def check_option_pairs(args):
+    """Opciones que solo tienen sentido junto a una accion."""
+    if args.formato and not (args.report or args.mis_horas or args.horas_equipo or args.gantt):
+        raise RuntimeError("--formato va con --report, --mis-horas, --horas-equipo o --gantt.")
+    if args.con and args.relacionar is None and args.desrelacionar is None:
+        raise RuntimeError("--con va con --relacionar o --desrelacionar.")
+    if args.como and args.relacionar is None:
+        raise RuntimeError("--como va con --relacionar.")
+    if args.retraso is not None and args.relacionar is None:
+        raise RuntimeError("--retraso va con --relacionar.")
+    if (args.dias is not None or args.cascada) and args.mover is None:
+        raise RuntimeError("--dias y --cascada van con --mover.")
+
+
+def run_views(args, wanted):
+    """Acciones que solo leen."""
+    views = (
+        (args.mis_tareas, lambda: my_tasks(wanted)),
+        (args.mis_horas, lambda: my_hours(wanted, args.desde, args.formato)),
+        (args.report, lambda: report(wanted, args.formato)),
+        (args.sprint_actual, lambda: sprint_status(wanted)),
+        (args.horas_equipo, lambda: team_hours(wanted, args.desde, args.formato)),
+        (args.revisar, lambda: review_project(wanted)),
+        (args.atrasadas, lambda: late_tasks(wanted)),
+        (args.burndown, lambda: sprint_burndown(wanted, args.sprint)),
+        (args.daily, lambda: daily(wanted, args.fecha)),
+    )
+    return next((action() for chosen, action in views if chosen), NOT_MINE)
+
+
+def run_planning(args, wanted):
+    """Sprint, relaciones, fechas, adjuntos y cronometro."""
+    if args.campo and not args.llenar_campos:
+        raise RuntimeError("--campo va con --llenar-campos.")
+    if args.llenar_campos:
+        return fill_fields(wanted, args.campo or (), args.dry_run)
+    if args.cerrar_sprint is not None:
+        return close_sprint(wanted, args.cerrar_sprint, args.sprint, args.dry_run)
+    if args.crear_desde is not None:
+        return create_from_csv(wanted, args.crear_desde, args.dry_run)
+    if args.relacionar is not None:
+        if not args.con:
+            raise RuntimeError("Dime con que tarea relacionarla: --con ID.")
+        return relate(wanted, args.relacionar, args.con, args.como or "relacionada", lag=args.retraso,
+                      dry_run=args.dry_run)
+    if args.desrelacionar is not None:
+        if not args.con:
+            raise RuntimeError("Dime de que tarea separarla: --con ID.")
+        return unrelate(wanted, args.desrelacionar, args.con, args.dry_run)
+    if args.mover is not None:
+        if args.dias is None:
+            raise RuntimeError("Dime cuantos dias: --dias N (negativo para adelantarla).")
+        return move_task(wanted, args.mover, args.dias, args.cascada, args.dry_run)
+    if args.manual is not None or args.automatica is not None:
+        return set_scheduling(wanted, args.manual or args.automatica, args.manual is not None, args.dry_run)
+    if args.gantt:
+        return gantt(wanted, args.sprint, args.padre, args.formato)
+    if args.adjuntar:
+        task_id, path = args.adjuntar
+        if not task_id.isdigit():
+            raise RuntimeError(f"--adjuntar recibe primero el numero de la tarea y despues el archivo, no {task_id}.")
+        return attach(wanted, int(task_id), path, args.dry_run)
+    if args.iniciar is not None:
+        return start_timer(wanted, args.iniciar)
+    if args.parar:
+        return stop_timer(args.comment, args.dry_run)
+    return NOT_MINE
+
+
+def run_members_and_hours(args, wanted):
+    """Miembros, correcciones de horas, una tarea y busqueda."""
+    if args.miembros:
+        return list_members(wanted)
+    if args.editar_horas is not None:
+        return edit_hours(wanted, args.editar_horas, args.hours, args.fecha, args.comment, args.dry_run)
+    if args.borrar_horas is not None:
+        return delete_hours(wanted, args.borrar_horas, args.dry_run)
+    if args.ver is not None:
+        return show_task(wanted, args.ver)
+    if args.buscar is not None:
+        return search_tasks(wanted, args.buscar)
+    return NOT_MINE
+
+
+def run_updates(args, wanted):
+    """Puntos, crear tareas y cambios a tareas existentes (--wp, --commit, --en-texto)."""
+    if args.puntos is not None:
+        others = (args.hours, args.comment, args.fecha, args.sprint, args.status, args.percent is not None,
+                  args.prioridad, args.asignar, args.padre, args.estimado, args.inicio, args.fin)
+        if any(others):
+            raise RuntimeError("--puntos solo acepta --total, --peso y --dry-run. Cambia las tareas con --wp.")
+        return story_points(wanted, args.puntos, args.total, args.peso, args.dry_run)
+    if args.total or args.peso:
+        raise RuntimeError("--total y --peso van con --puntos.")
+    names = dict(sprint=args.sprint, status=args.status, priority=args.prioridad, assignee_text=args.asignar,
+                 parent=args.padre)
+    values = dict(percent=args.percent, estimate=args.estimado, start=args.inicio, due=args.fin)
+    if args.crear is not None:
+        # Ignorarlas en silencio dejaria horas sin registrar creyendo que quedaron.
+        if args.hours or args.comment or args.fecha:
+            raise RuntimeError("--crear no registra horas ni comentarios. Crea la tarea y despues usa --wp con su numero.")
+        return create_work_package(wanted, args.crear, kind=args.tipo, description=args.descripcion,
+                                   dry_run=args.dry_run, **values, **names)
+    changes = dict(day=args.fecha, dry_run=args.dry_run, **values, **names)
+    if args.commit:
+        return from_last_commit(wanted, hours=args.hours, comment=args.comment, **changes)
+    if args.en_texto is not None:
+        return update_references(wanted, args.en_texto, hours=args.hours, comment=args.comment, **changes)
+    return update_work_package(wanted, args.wp, hours=args.hours, comment=args.comment, **changes)
+
+
+def run(args):
+    if args.check:
+        return self_check()
+    if args.proyectos:
+        return list_projects()
+    check_option_pairs(args)
+    wanted = args.proyecto or read_setting("GESPRO_PROJECT")
+    for step in (run_views, run_planning, run_members_and_hours):
+        result = step(args, wanted)
+        if result is not NOT_MINE:
+            return result
+    return run_updates(args, wanted)
+
+
+def main():
+    args = build_parser().parse_args()
     # En Windows, lo que sale a un archivo o a otro programa iria en cp1252 y romperia las tildes.
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-
     try:
-        if args.check:
-            return self_check()
-        if args.proyectos:
-            return list_projects()
-        if args.formato and not (args.report or args.mis_horas or args.horas_equipo or args.gantt):
-            raise RuntimeError("--formato va con --report, --mis-horas, --horas-equipo o --gantt.")
-        if args.con and args.relacionar is None and args.desrelacionar is None:
-            raise RuntimeError("--con va con --relacionar o --desrelacionar.")
-        if args.como and args.relacionar is None:
-            raise RuntimeError("--como va con --relacionar.")
-        if args.retraso is not None and args.relacionar is None:
-            raise RuntimeError("--retraso va con --relacionar.")
-        if (args.dias is not None or args.cascada) and args.mover is None:
-            raise RuntimeError("--dias y --cascada van con --mover.")
-        wanted = args.proyecto or read_setting("GESPRO_PROJECT")
-        if args.mis_tareas:
-            return my_tasks(wanted)
-        if args.mis_horas:
-            return my_hours(wanted, args.desde, args.formato)
-        if args.report:
-            return report(wanted, args.formato)
-        if args.sprint_actual:
-            return sprint_status(wanted)
-        if args.horas_equipo:
-            return team_hours(wanted, args.desde, args.formato)
-        if args.revisar:
-            return review_project(wanted)
-        if args.atrasadas:
-            return late_tasks(wanted)
-        if args.burndown:
-            return sprint_burndown(wanted, args.sprint)
-        if args.daily:
-            return daily(wanted, args.fecha)
-        if args.campo and not args.llenar_campos:
-            raise RuntimeError("--campo va con --llenar-campos.")
-        if args.llenar_campos:
-            return fill_fields(wanted, args.campo or (), args.dry_run)
-        if args.cerrar_sprint is not None:
-            return close_sprint(wanted, args.cerrar_sprint, args.sprint, args.dry_run)
-        if args.crear_desde is not None:
-            return create_from_csv(wanted, args.crear_desde, args.dry_run)
-        if args.relacionar is not None:
-            if not args.con:
-                raise RuntimeError("Dime con que tarea relacionarla: --con ID.")
-            return relate(wanted, args.relacionar, args.con, args.como or "relacionada", lag=args.retraso,
-                          dry_run=args.dry_run)
-        if args.desrelacionar is not None:
-            if not args.con:
-                raise RuntimeError("Dime de que tarea separarla: --con ID.")
-            return unrelate(wanted, args.desrelacionar, args.con, args.dry_run)
-        if args.mover is not None:
-            if args.dias is None:
-                raise RuntimeError("Dime cuantos dias: --dias N (negativo para adelantarla).")
-            return move_task(wanted, args.mover, args.dias, args.cascada, args.dry_run)
-        if args.manual is not None or args.automatica is not None:
-            return set_scheduling(wanted, args.manual or args.automatica, args.manual is not None, args.dry_run)
-        if args.gantt:
-            return gantt(wanted, args.sprint, args.padre, args.formato)
-        if args.adjuntar:
-            task_id, path = args.adjuntar
-            if not task_id.isdigit():
-                raise RuntimeError(f"--adjuntar recibe primero el numero de la tarea y despues el archivo, no {task_id}.")
-            return attach(wanted, int(task_id), path, args.dry_run)
-        if args.iniciar is not None:
-            return start_timer(wanted, args.iniciar)
-        if args.parar:
-            return stop_timer(args.comment, args.dry_run)
-        if args.miembros:
-            return list_members(wanted)
-        if args.editar_horas is not None:
-            return edit_hours(wanted, args.editar_horas, args.hours, args.fecha, args.comment, args.dry_run)
-        if args.borrar_horas is not None:
-            return delete_hours(wanted, args.borrar_horas, args.dry_run)
-        if args.ver is not None:
-            return show_task(wanted, args.ver)
-        if args.buscar is not None:
-            return search_tasks(wanted, args.buscar)
-        if args.puntos is not None:
-            others = (args.hours, args.comment, args.fecha, args.sprint, args.status, args.percent is not None,
-                      args.prioridad, args.asignar, args.padre, args.estimado, args.inicio, args.fin)
-            if any(others):
-                raise RuntimeError("--puntos solo acepta --total, --peso y --dry-run. Cambia las tareas con --wp.")
-            return story_points(wanted, args.puntos, args.total, args.peso, args.dry_run)
-        if args.total or args.peso:
-            raise RuntimeError("--total y --peso van con --puntos.")
-        names = dict(sprint=args.sprint, status=args.status, priority=args.prioridad, assignee_text=args.asignar,
-                     parent=args.padre)
-        values = dict(percent=args.percent, estimate=args.estimado, start=args.inicio, due=args.fin)
-        if args.crear is not None:
-            # Ignorarlas en silencio dejaria horas sin registrar creyendo que quedaron.
-            if args.hours or args.comment or args.fecha:
-                raise RuntimeError("--crear no registra horas ni comentarios. Crea la tarea y despues usa --wp con su numero.")
-            return create_work_package(wanted, args.crear, kind=args.tipo, description=args.descripcion,
-                                       dry_run=args.dry_run, **values, **names)
-        changes = dict(day=args.fecha, dry_run=args.dry_run, **values, **names)
-        if args.commit:
-            return from_last_commit(wanted, hours=args.hours, comment=args.comment, **changes)
-        if args.en_texto is not None:
-            return update_references(wanted, args.en_texto, hours=args.hours, comment=args.comment, **changes)
-        return update_work_package(wanted, args.wp, hours=args.hours, comment=args.comment, **changes)
+        return run(args)
     except (RuntimeError, KeyError, ValueError) as error:
         print(f"Error: {error}")
         return 1
-
 
 if __name__ == "__main__":
     sys.exit(main())

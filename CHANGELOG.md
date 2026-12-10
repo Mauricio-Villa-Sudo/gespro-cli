@@ -2,6 +2,17 @@
 
 Los cambios de cada versión, del más nuevo al más antiguo.
 
+## Sin publicar
+
+### Cambiado
+
+- La CI revisa el código con ruff. Las reglas están en `pyproject.toml`.
+- `main()` y los checks largos de `--check` quedaron en funciones de menos de 50 líneas. Los comandos
+  y sus opciones no cambian.
+- `docs/adr/0001-un-solo-archivo.md` explica por qué `gespro.py` sigue siendo un solo archivo.
+- `.gitattributes` guarda los archivos de texto con LF, para que `ejemplos/post-commit` no se rompa
+  con saltos de línea de Windows.
+
 ## 1.10.0, 14 de octubre de 2026
 
 ### Agregado

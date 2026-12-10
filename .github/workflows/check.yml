@@ -9,8 +9,18 @@ permissions:
   contents: read
 
 jobs:
-  autotest:
+  lint:
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Same rules as pyproject.toml; pinned so a new ruff release cannot break the build.
+      - uses: astral-sh/ruff-action@v3
+        with:
+          version: "0.16.7"
+
+  autotest:
+    # ubuntu-latest (26.04) has no Python 3.9 build, and 3.9 is the oldest version the README supports.
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         python: ["3.9", "3.12"]
