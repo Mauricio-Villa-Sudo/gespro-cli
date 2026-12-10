@@ -19,7 +19,8 @@ jobs:
           version: "0.16.7"
 
   autotest:
-    runs-on: ubuntu-latest
+    # ubuntu-latest (26.04) has no Python 3.9 build, and 3.9 is the oldest version the README supports.
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         python: ["3.9", "3.12"]
