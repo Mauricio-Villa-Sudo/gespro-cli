@@ -68,6 +68,13 @@ def build_server():
     server = Server("gespro", instructions=(
         "Herramientas para GesPro, el OpenProject de la carrera. Las tareas se nombran por numero (#620). "
         "Antes de escribir algo que no se pueda deshacer facil, prueba con dry_run=True y muestra el resultado."))
+    add_read_tools(server)
+    add_write_tools(server)
+    return server
+
+
+def add_read_tools(server):
+    """Las herramientas que solo consultan GesPro."""
 
     @server.tool()
     def mis_tareas() -> str:
@@ -109,6 +116,10 @@ def build_server():
         """Texto del standup con tus horas del dia habil anterior, o del dia dado (AAAA-MM-DD)."""
         return run("--daily", *flags(fecha=fecha))
 
+
+def add_write_tools(server):
+    """Las herramientas que cambian GesPro; todas aceptan dry_run."""
+
     @server.tool()
     def actualizar_tarea(id: int, status: str | None = None, percent: int | None = None, hours: float | None = None,
                          fecha: str | None = None, comment: str | None = None, sprint: str | None = None,
@@ -132,8 +143,6 @@ def build_server():
         return run(*flags(crear=asunto, tipo=tipo, descripcion=descripcion, padre=padre, sprint=sprint,
                                              status=status, asignar=asignar, estimado=estimado, inicio=inicio,
                                              fin=fin, dry_run=dry_run))
-
-    return server
 
 
 if __name__ == "__main__":

@@ -1857,11 +1857,8 @@ def member(user_id, name, role="Developer"):
     return {"_links": {"principal": {"title": name, "href": f"/api/v3/users/{user_id}"}, "roles": [{"title": role}]}}
 
 
-def check_api_flows():
-    """Los flujos que hablan con GesPro y con Git, con respuestas fijas en vez de la red."""
-    from unittest import mock
-
-    here = sys.modules[__name__]
+def check_board_sync():
+    """Un cambio de sprint y estado mueve la tarjeta entre tableros, con respuestas fijas en vez de la red."""
     work_package = {"id": 620, "lockVersion": 3, "subject": "Carrito",
                     "_links": {"project": {"href": "/api/v3/projects/7"}, "priority": {"title": "Normal"},
                                "version": {"title": "Sprint 1"}, "status": {"title": "New"}}}
@@ -1895,6 +1892,12 @@ def check_api_flows():
                           ("PATCH", "/api/v3/queries/21/order", {"delta": {"620": 0}})]
     assert board_key("REVIEW /QA") == board_key("Review/QA") == BOARD_COLUMNS["in review"]
 
+
+def check_api_errors():
+    """Errores de la API y de la red, commits de un rebase y gespro.env con BOM."""
+    from unittest import mock
+
+    here = sys.modules[__name__]
     for code, expected in ((404, "no ve el proyecto"), (403, "no ve el proyecto"), (401, "HTTP 401")):
         failure = RuntimeError(f"GET /api/v3/projects/demo -> HTTP {code}: ...")
         with mock.patch.object(here, "request", side_effect=failure):
@@ -1918,19 +1921,27 @@ def check_api_flows():
             assert read_setting("GESPRO_CHECK") == "abc"
 
 
-def check_new_commands():
-    """--crear, --editar-horas y --borrar-horas, con respuestas fijas en vez de la red."""
-    from unittest import mock
+def check_api_flows():
+    """Los flujos que hablan con GesPro y con Git, con respuestas fijas en vez de la red."""
+    check_board_sync()
+    check_api_errors()
 
-    def entry(user_id, project_id=7):
-        return {"id": 372, "spentOn": "2026-09-29", "hours": "PT2H", "comment": {"raw": "Carrito"},
-                "_links": {"user": {"href": f"/api/v3/users/{user_id}"}, "project": {"href": f"/api/v3/projects/{project_id}"},
-                           "entity": {"href": "/api/v3/work_packages/620"}}}
 
-    def reply(method, payload):
-        return {**entry(43), **(payload or {}), "subject": (payload or {}).get("subject")}
+def time_entry(user_id, project_id=7):
+    """Un registro de horas de #620, para --check."""
+    return {"id": 372, "spentOn": "2026-09-29", "hours": "PT2H", "comment": {"raw": "Carrito"},
+            "_links": {"user": {"href": f"/api/v3/users/{user_id}"}, "project": {"href": f"/api/v3/projects/{project_id}"},
+                       "entity": {"href": "/api/v3/work_packages/620"}}}
 
-    pages = {
+
+def time_entry_reply(method, payload):
+    """Lo que responde GesPro al crear o cambiar algo en los checks de --crear y de horas."""
+    return {**time_entry(43), **(payload or {}), "subject": (payload or {}).get("subject")}
+
+
+def new_commands_pages():
+    """Respuestas fijas para --crear, --editar-horas y --borrar-horas."""
+    return {
         "/api/v3/projects/demo": {"id": 7},
         "/api/v3/users/me": {"name": "YO", "_links": {"self": {"href": "/api/v3/users/43"}}},
         "/api/v3/projects/7/types": {"_embedded": {"elements": [{"id": 1, "name": "Task"}]}},
@@ -1939,14 +1950,16 @@ def check_new_commands():
         "/api/v3/projects/7/work_packages": {"_embedded": {"elements": [
             {"id": 600, "subject": "Planning", "_links": {"assignee": {"href": "/api/v3/users/9"}}},
             {"id": 601, "subject": "Login", "_links": {"assignee": {"href": "/api/v3/users/43"}}}]}},
-        "/api/v3/time_entries/372": entry(43),
-        "/api/v3/time_entries/373": entry(44),
-        "/api/v3/time_entries/374": entry(43, project_id=8),
+        "/api/v3/time_entries/372": time_entry(43),
+        "/api/v3/time_entries/373": time_entry(44),
+        "/api/v3/time_entries/374": time_entry(43, project_id=8),
     }
+
+
+def check_create_command():
+    """--crear no duplica tareas y asigna a quien corresponde."""
     writes = []
-    terminal = mock.Mock(**{"isatty.return_value": False})
-    with fake_api(pages, writes, reply), mock.patch.object(sys, "stdin", terminal), \
-            contextlib.redirect_stdout(io.StringIO()):
+    with fake_api(new_commands_pages(), writes, time_entry_reply), contextlib.redirect_stdout(io.StringIO()):
         # El mismo asunto con otra persona es otra tarea; con la misma persona, ya existe. Sin --asignar es tuya.
         create_work_package("demo", "planning", parent=533, assignee_text="tomas")
         create_work_package("demo", "Planning", assignee_text="camila")
@@ -1956,7 +1969,17 @@ def check_new_commands():
         assert set(writes[0][2]["_links"]) == {"type", "parent", "assignee"}
         assert writes[0][2]["_links"]["assignee"] == {"href": "/api/v3/users/8"}
         assert writes[1][2]["_links"]["assignee"] == {"href": "/api/v3/users/43"}
-        writes.clear()
+        assert "asunto" in error_of(create_work_package, "demo", "  ")
+
+
+def check_hours_commands():
+    """--editar-horas y --borrar-horas: solo las tuyas, y en una terminal pide confirmar."""
+    from unittest import mock
+
+    writes = []
+    terminal = mock.Mock(**{"isatty.return_value": False})
+    with fake_api(new_commands_pages(), writes, time_entry_reply), mock.patch.object(sys, "stdin", terminal), \
+            contextlib.redirect_stdout(io.StringIO()):
         edit_hours("demo", 372, hours=1.5, day="2026-09-28")
         delete_hours("demo", 372)
         assert writes == [("PATCH", "/api/v3/time_entries/372", {"hours": "PT1H30M", "spentOn": "2026-09-28"}),
@@ -1976,8 +1999,13 @@ def check_new_commands():
         edit_hours("demo", 372, hours=1.0, dry_run=True)
         delete_hours("demo", 372, dry_run=True)
         assert "Dime que cambiar" in error_of(edit_hours, "demo", 372)
-        assert "asunto" in error_of(create_work_package, "demo", "  ")
         assert writes == []
+
+
+def check_new_commands():
+    """--crear, --editar-horas y --borrar-horas, con respuestas fijas en vez de la red."""
+    check_create_command()
+    check_hours_commands()
 
 
 def check_team_views():
@@ -2027,8 +2055,8 @@ def check_team_views():
     assert "Sin horas en estas fechas: P3\n" in text  # P4 es docente
 
 
-def check_story_points():
-    """El reparto de --puntos y su escritura, con respuestas fijas en vez de la red."""
+def check_points_split():
+    """El reparto de puntos entre tareas segun sus horas."""
     parts, step = split_points(8, [9, 11, 8, 8, 18, 11, 7, 4])
     assert sum(parts) == 8 and step == 0.5 and parts[4] == 2
     assert split_points(3, [13, 12, 7]) == ([1.5, 1.0, 0.5], 0.5)
@@ -2048,7 +2076,10 @@ def check_story_points():
     for bad in ("540", "x=2", "540=-1", "540=nan", "540=inf"):
         error_of(weight_arg, bad, error=argparse.ArgumentTypeError)
 
-    pair = [{"id": 540, "subject": "S2 · Carrito"}, {"id": 541, "subject": "Pago"}]
+
+def check_points_block():
+    """La tabla de puntos en la descripcion de la historia se reemplaza sin tocar lo que escribio el equipo."""
+    pair =[{"id": 540, "subject": "S2 · Carrito"}, {"id": 541, "subject": "Pago"}]
     first, second = points_block(pair, [1.5, 0.5], [75, 25], 0.5), points_block(pair, [1.25, 0.75], [62, 38], 0.25)
     assert "| #540 Carrito | 1,5 | 75% |" in first  # sin el prefijo de sprint
     once = with_points_block("Como usuario quiero pagar.", first)
@@ -2068,6 +2099,9 @@ def check_story_points():
     assert with_points_block(empty, second) == f"Intro.\n\n{table}\n\n{sentence}\n\nTodavia no tiene tareas."
     assert with_points_block("Intro.\n\n" + POINTS_HEADER, second) == f"Intro.\n\n{table}\n\n{sentence}"
 
+
+def check_points_command():
+    """--puntos contra la API falsa: validaciones, --dry-run y la escritura."""
     def task(task_id, estimated, subject="Tarea"):
         return {"id": task_id, "subject": subject, "estimatedTime": estimated}
 
@@ -2092,10 +2126,15 @@ def check_story_points():
     assert raw.startswith("Texto.\n\n**Puntos por tarea**") and "| #535 A / B | 2 | 67% |" in raw and "| #536 Tarea | 1 | 33% |" in raw
 
 
-def check_more_commands():
-    """--estimado, --inicio, --fin, --buscar y --ver, con respuestas fijas en vez de la red."""
-    from unittest import mock
+def check_story_points():
+    """El reparto de --puntos y su escritura, con respuestas fijas en vez de la red."""
+    check_points_split()
+    check_points_block()
+    check_points_command()
 
+
+def check_value_args():
+    """Los valores de --estimado, --inicio y --fin, antes de llamar a GesPro."""
     assert day_arg("2099-01-01") == "2099-01-01" and estimate_arg("40") == 40 and estimate_arg("1,5") == 1.5
     for bad in ("0", "-1", "nan", "inf", "0,005"):
         error_of(estimate_arg, bad, error=argparse.ArgumentTypeError)
@@ -2103,6 +2142,12 @@ def check_more_commands():
     assert value_fields(None, None, None, "2026-10-14", milestone=True)[0] == {"date": "2026-10-14"}
     assert "una sola fecha" in error_of(value_fields, None, None, "2026-10-09", "2026-10-14", True)
 
+
+def check_more_commands():
+    """--estimado, --inicio, --fin, --buscar y --ver, con respuestas fijas en vez de la red."""
+    from unittest import mock
+
+    check_value_args()
     me_link = {"href": "/api/v3/users/43"}
     task = {"id": 620, "lockVersion": 1, "subject": "Página integradora", "percentageDone": 0, "estimatedTime": "PT3H",
             "description": {"raw": "Primera linea."},
@@ -2209,16 +2254,13 @@ def check_planning_rules():
     assert writes == []
 
 
-def check_planning_commands():
-    """Los comandos de planificacion y el cronometro contra la API falsa."""
-    from unittest import mock
-
-    here = sys.modules[__name__]
+def planning_pages():
+    """Respuestas fijas para los comandos de planificacion y el cronometro."""
     me_link = {"href": "/api/v3/users/43"}
     sprint_tasks = [planning_task(10), planning_task(11, status=7), planning_task(12, "User story")]
     entry = {"id": 1, "spentOn": "2026-10-08", "hours": "PT1H30M", "comment": {"raw": "Login listo"},
              "_links": {"user": {"title": "YO"}, "entity": {"href": "/api/v3/work_packages/10", "title": "Tarea 10"}}}
-    pages = {
+    return {
         "/api/v3/projects/demo": {"id": 7, "name": "Demo"},
         "/api/v3/grids": {"_embedded": {"elements": []}},
         "/api/v3/users/me": {"name": "YO", "_links": {"self": me_link}},
@@ -2233,9 +2275,13 @@ def check_planning_commands():
         "/api/v3/time_entries": {"_embedded": {"elements": [entry]}},
         "/api/v3/memberships": {"_embedded": {"elements": [member(43, "YO")]}},
     }
+
+
+def check_planning_commands():
+    """Los comandos de planificacion contra la API falsa."""
     writes, output = [], io.StringIO()
-    with tempfile.TemporaryDirectory() as folder, fake_api(pages, writes, lambda m, p: {"id": 900, "subject": "x"}), \
-            mock.patch.object(here, "TIMER_FILE", os.path.join(folder, "cronometro.json")), \
+    with tempfile.TemporaryDirectory() as folder, \
+            fake_api(planning_pages(), writes, lambda m, p: {"id": 900, "subject": "x"}), \
             contextlib.redirect_stdout(output):
         review_project("demo")
         late_tasks("demo")
@@ -2261,7 +2307,21 @@ def check_planning_commands():
         attach("demo", 10, path)
         assert writes[0][1] == "/api/v3/work_packages/10/attachments" and writes[0][2][1].startswith("multipart/form-data")
         assert "No existe el archivo" in error_of(attach, "demo", 10, os.path.join(folder, "nada.png"))
-        writes.clear()
+    text = output.getvalue()
+    assert "== 1 historias sin puntos" in text and "0 tareas abiertas con la fecha" in text
+    assert "Sprint 3: 4 h estimadas en 2 tareas" in text  # la historia no suma: sus horas son las de sus tareas
+    assert "- #10 Tarea 10: Login listo (1,5 h)" in text and '"persona": "YO"' in text
+
+
+def check_timer():
+    """--iniciar y --detener: el cronometro registra las horas y borra su archivo."""
+    from unittest import mock
+
+    here = sys.modules[__name__]
+    writes = []
+    with tempfile.TemporaryDirectory() as folder, fake_api(planning_pages(), writes, lambda m, p: {"id": 900}), \
+            mock.patch.object(here, "TIMER_FILE", os.path.join(folder, "cronometro.json")), \
+            contextlib.redirect_stdout(io.StringIO()):
         start_timer("demo", 10)
         assert "Ya corre el cronometro de #10" in error_of(start_timer, "demo", 11)
         started = (datetime.datetime.now() - datetime.timedelta(minutes=90)).replace(microsecond=0)
@@ -2273,10 +2333,6 @@ def check_planning_commands():
         assert [w[1] for w in writes] == ["/api/v3/time_entries", "/api/v3/work_packages/10/activities"]
         assert writes[0][2]["hours"] == "PT1H30M" and not os.path.exists(here.TIMER_FILE)
         assert "No hay cronometro" in error_of(stop_timer)
-    text = output.getvalue()
-    assert "== 1 historias sin puntos" in text and "0 tareas abiertas con la fecha" in text
-    assert "Sprint 3: 4 h estimadas en 2 tareas" in text  # la historia no suma: sus horas son las de sus tareas
-    assert "- #10 Tarea 10: Login listo (1,5 h)" in text and '"persona": "YO"' in text
 
 
 def check_planning():
@@ -2284,6 +2340,7 @@ def check_planning():
     --formato y el cronometro, con respuestas fijas en vez de la red."""
     check_planning_rules()
     check_planning_commands()
+    check_timer()
 
 
 def check_gantt_dates():
