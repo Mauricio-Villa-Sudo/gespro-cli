@@ -2149,32 +2149,29 @@ def check_more_commands():
         assert main() == 0
 
 
-def check_planning():
-    """--revisar, --atrasadas, --burndown, --daily, --cerrar-sprint, --crear-desde, --relacionar, --adjuntar,
-    --formato y el cronometro, con respuestas fijas en vez de la red."""
-    from unittest import mock
+def planning_task(task_id, kind="Task", status=1, **fields):
+    """Una tarea de GesPro para los checks de planificacion."""
+    links = {"type": {"title": kind}, "status": {"href": f"/api/v3/statuses/{status}", "title": "In progress"},
+             "project": {"href": "/api/v3/projects/7"}, "parent": {"href": "/api/v3/work_packages/1"},
+             "assignee": {"href": "/api/v3/users/43", "title": "YO"}, "version": {"href": "/api/v3/versions/3"},
+             "priority": {"title": "Normal"}}
+    links.update(fields.pop("links", {}))
+    return {"id": task_id, "lockVersion": 1, "subject": f"Tarea {task_id}", "estimatedTime": "PT2H",
+            "spentTime": "PT1H", "_links": links, **fields}
 
-    here = sys.modules[__name__]
 
-    def task(task_id, kind="Task", status=1, **fields):
-        links = {"type": {"title": kind}, "status": {"href": f"/api/v3/statuses/{status}", "title": "In progress"},
-                 "project": {"href": "/api/v3/projects/7"}, "parent": {"href": "/api/v3/work_packages/1"},
-                 "assignee": {"href": "/api/v3/users/43", "title": "YO"}, "version": {"href": "/api/v3/versions/3"},
-                 "priority": {"title": "Normal"}}
-        links.update(fields.pop("links", {}))
-        return {"id": task_id, "lockVersion": 1, "subject": f"Tarea {task_id}", "estimatedTime": "PT2H",
-                "spentTime": "PT1H", "_links": links, **fields}
-
+def check_planning_rules():
+    """--revisar, --atrasadas, --burndown, CSV, adjuntos y --formato sin pasar por la API."""
     closed = {"/api/v3/statuses/7"}
-    tasks = [task(1, "Epic", links={"parent": {"href": None}}), task(2, "User story", storyPoints=None),
-             task(3, links={"parent": {"href": None}, "assignee": {"href": None}}),
-             task(4, estimatedTime=None, links={"version": {"href": None}}), task(5, status=7, spentTime="PT0S"),
-             task(6)]
+    tasks = [planning_task(1, "Epic", links={"parent": {"href": None}}), planning_task(2, "User story", storyPoints=None),
+             planning_task(3, links={"parent": {"href": None}, "assignee": {"href": None}}),
+             planning_task(4, estimatedTime=None, links={"version": {"href": None}}), planning_task(5, status=7, spentTime="PT0S"),
+             planning_task(6)]
     problems = {label.split(" (")[0]: [t["id"] for t in found] for label, found in project_problems(tasks, closed).items()}
     assert problems == {"historias sin puntos": [2], "sin padre": [3], "abiertas sin asignar": [3],
                         "abiertas sin horas estimadas": [4], "abiertas sin sprint": [4], "cerradas sin horas registradas": [5]}
-    dated = [task(7, dueDate="2026-10-01"), task(8, dueDate="2026-10-09"), task(9, status=7, dueDate="2026-09-01"),
-             task(10, date="2026-10-02")]  # un hito vencido tambien cuenta
+    dated = [planning_task(7, dueDate="2026-10-01"), planning_task(8, dueDate="2026-10-09"), planning_task(9, status=7, dueDate="2026-09-01"),
+             planning_task(10, date="2026-10-02")]  # un hito vencido tambien cuenta
     assert [t["id"] for t in overdue(dated, closed, "2026-10-09")] == [7, 10]
     days = burndown("2026-10-05", "2026-10-07", 10, {"2026-10-05": 4, "2026-10-04": 99}, "2026-10-06")
     assert days == [("2026-10-05", 6, 10), ("2026-10-06", 6, 5), ("2026-10-07", None, 0)]
@@ -2211,8 +2208,14 @@ def check_planning():
         assert sync_board("x", bad_board, 620, "to do", False) is False
     assert writes == []
 
+
+def check_planning_commands():
+    """Los comandos de planificacion y el cronometro contra la API falsa."""
+    from unittest import mock
+
+    here = sys.modules[__name__]
     me_link = {"href": "/api/v3/users/43"}
-    sprint_tasks = [task(10), task(11, status=7), task(12, "User story")]
+    sprint_tasks = [planning_task(10), planning_task(11, status=7), planning_task(12, "User story")]
     entry = {"id": 1, "spentOn": "2026-10-08", "hours": "PT1H30M", "comment": {"raw": "Login listo"},
              "_links": {"user": {"title": "YO"}, "entity": {"href": "/api/v3/work_packages/10", "title": "Tarea 10"}}}
     pages = {
@@ -2226,7 +2229,7 @@ def check_planning():
             {"id": 4, "name": "Sprint 4", "startDate": "2026-10-22", "endDate": "2026-11-04"}]}},
         "/api/v3/projects/7/types": {"_embedded": {"elements": [{"id": 1, "name": "Task"}]}},
         "/api/v3/projects/7/work_packages": {"_embedded": {"elements": sprint_tasks}},
-        "/api/v3/work_packages/10": task(10), "/api/v3/work_packages/11": task(11),
+        "/api/v3/work_packages/10": planning_task(10), "/api/v3/work_packages/11": planning_task(11),
         "/api/v3/time_entries": {"_embedded": {"elements": [entry]}},
         "/api/v3/memberships": {"_embedded": {"elements": [member(43, "YO")]}},
     }
@@ -2276,8 +2279,15 @@ def check_planning():
     assert "- #10 Tarea 10: Login listo (1,5 h)" in text and '"persona": "YO"' in text
 
 
-def check_gantt():
-    """--mover, --retraso, --desrelacionar, --manual/--automatica y --gantt contra la API falsa."""
+def check_planning():
+    """--revisar, --atrasadas, --burndown, --daily, --cerrar-sprint, --crear-desde, --relacionar, --adjuntar,
+    --formato y el cronometro, con respuestas fijas en vez de la red."""
+    check_planning_rules()
+    check_planning_commands()
+
+
+def check_gantt_dates():
+    """Dias habiles, feriados y los argumentos de fechas."""
     # Martes menos 3 dias habiles es el jueves anterior; del miercoles 30 de diciembre, 5 saltan el fin de semana.
     assert shift_day("2026-10-13", -3, WEEKEND) == "2026-10-08" and shift_day("2026-12-30", 5, WEEKEND) == "2027-01-06"
     assert shift_day("2026-10-16", 1, WEEKEND) == "2026-10-19" and shift_day("2026-10-13", -3) == "2026-10-10"
@@ -2289,6 +2299,9 @@ def check_gantt():
     for bad in ("-1", "1,5", "dos"):
         error_of(lag_arg, bad, error=argparse.ArgumentTypeError)
 
+
+def gantt_fixture():
+    """Tareas #20 a #26 con sus relaciones y la API falsa que las sirve. Devuelve (task, api, pages, dates)."""
     def task(task_id, start=None, due=None, **fields):
         return {"id": task_id, "lockVersion": 1, "subject": f"Tarea {task_id}", "startDate": start, "dueDate": due,
                 "duration": "P3D" if start else None, "scheduleManually": True,
@@ -2333,6 +2346,12 @@ def check_gantt():
 
     pages = api()
     dates = lambda write: (write[1].rsplit("/", 1)[1], write[2].get("startDate") or write[2].get("dueDate"))
+    return task, api, pages, dates
+
+
+def check_gantt_commands():
+    """--mover, --relacionar con retraso, --desrelacionar, --manual/--automatica y --gantt."""
+    task, api, pages, dates = gantt_fixture()
     writes, output = [], io.StringIO()
     with fake_api(pages, writes), contextlib.redirect_stdout(output):
         move_task("demo", 20, 2, cascade=True)
@@ -2375,6 +2394,10 @@ def check_gantt():
                            "dias": "", "despues de": "", "hito": True}
         assert rows[4]["despues de"] == "#21" and rows[1]["despues de"] == ""
 
+
+def check_gantt_cascade():
+    """Cascada con tareas automaticas y feriados de GesPro."""
+    task, api, pages, dates = gantt_fixture()
     # Una sucesora con programacion automatica la corre GesPro; la que viene despues de ella, si es manual, no.
     auto = task(21, "2026-10-19", "2026-10-21", scheduleManually=False)
     writes = []
@@ -2394,6 +2417,10 @@ def check_gantt():
         move_task("demo", 20, 2)
     assert [dates(w) for w in writes] == [("20", "2026-10-16")]
 
+
+def check_gantt_failures():
+    """Sin calendario, otro proyecto, dias corridos y errores a mitad de la cascada."""
+    task, api, pages, dates = gantt_fixture()
     # Si GesPro no entrega el calendario, cuenta de lunes a viernes y lo dice.
     def no_calendar(path):
         raise RuntimeError("GET /api/v3/days/week -> HTTP 404: no existe")
@@ -2429,6 +2456,14 @@ def check_gantt():
         message = error_of(move_task, "demo", 20, 2, True)
         assert "HTTP 403" in message and "Ya movi #20." in message and [dates(w)[0] for w in writes] == ["20", "21"]
         assert "HTTP 422" in error_of(relate, "demo", 20, 22, "precede", 9)
+
+
+def check_gantt():
+    """--mover, --retraso, --desrelacionar, --manual/--automatica y --gantt contra la API falsa."""
+    check_gantt_dates()
+    check_gantt_commands()
+    check_gantt_cascade()
+    check_gantt_failures()
 
 
 def check_fill_fields():
