@@ -324,7 +324,8 @@ def already_noted(token, work_package_id, tag):
     activities = elements(request("GET", f"/api/v3/work_packages/{work_package_id}/activities", token))
     if any(tag in ((a.get("comment") or {}).get("raw") or "") for a in activities):
         return True
-    path = with_filters("/api/v3/time_entries", [{"entity_id": {"operator": "=", "values": [str(work_package_id)]}}], pageSize=500)
+    entity = {"entity_id": {"operator": "=", "values": [str(work_package_id)]}}
+    path = with_filters("/api/v3/time_entries", [entity], pageSize=500)
     return any(tag in ((e.get("comment") or {}).get("raw") or "") for e in elements(request("GET", path, token)))
 
 
@@ -551,16 +552,19 @@ def sprint_status(wanted):
                 and i["_links"]["status"]["href"] not in closed]
         print(f"\nTus tareas abiertas: {len(mine)}")
         for item in mine:
-            print(f"  #{item['id']:<5} {item['_links']['status']['title'][:12]:<12} {item.get('percentageDone') or 0:>3}%  {item['subject'][:60]}")
+            print(f"  #{item['id']:<5} {item['_links']['status']['title'][:12]:<12} "
+                  f"{item.get('percentageDone') or 0:>3}%  {item['subject'][:60]}")
     else:
         print("No hay sprints con fechas por delante.")
     if ended:
-        filters = [{"version": {"operator": "=", "values": [str(v["id"]) for v in ended]}}, {"status": {"operator": "o", "values": []}}]
+        filters = [{"version": {"operator": "=", "values": [str(v["id"]) for v in ended]}},
+                   {"status": {"operator": "o", "values": []}}]
         left_over = elements(request("GET", with_filters(tasks_path, filters, pageSize=500), token))
         print(f"\nSiguen abiertas de sprints que ya terminaron: {len(left_over)}")
         for item in left_over:
             who = (item["_links"].get("assignee") or {}).get("title") or "SIN ASIGNAR"
-            print(f"  #{item['id']:<5} {item['_links']['version']['title'][:10]:<10} {item['_links']['status']['title'][:12]:<12} "
+            links = item["_links"]
+            print(f"  #{item['id']:<5} {links['version']['title'][:10]:<10} {links['status']['title'][:12]:<12} "
                   f"{who[:22]:<22} {item['subject'][:40]}")
     return 0
 
@@ -692,7 +696,7 @@ def sync_board(token, grid, wp_id, target, dry_run):
         if widget.get("identifier") != "work_package_query" or not query_id:
             continue
         # El queryId sale del JSON del tablero y va a la ruta: solo un entero.
-        if not (type(query_id) is int or isinstance(query_id, str) and query_id.isascii() and query_id.isdigit()):
+        if not (type(query_id) is int or (isinstance(query_id, str) and query_id.isascii() and query_id.isdigit())):
             continue
         query = request("GET", f"/api/v3/queries/{query_id}?pageSize={BOARD_PAGE_SIZE}", token)
         inside = any(item["id"] == wp_id for item in elements(query["_embedded"]["results"]))
@@ -1315,7 +1319,7 @@ def pull_requests_by_task(prs):
             continue
         ids = set(references(f"{pr['title']}\n{pr.get('body') or ''}"))
         ids.update(int(n) for n in re.findall(r"(?:^|/)task/(\d+)", pr.get("headRefName") or ""))
-        found.update({task_id: pr["url"] for task_id in ids})
+        found.update(dict.fromkeys(ids, pr["url"]))
     return found
 
 
@@ -1709,7 +1713,7 @@ def multipart(file_name, data):
     body = (f'--{boundary}\r\nContent-Disposition: form-data; name="metadata"\r\n'
             f"Content-Type: application/json\r\n\r\n{metadata}\r\n"
             f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{safe}"\r\n'
-            f"Content-Type: {mime}\r\n\r\n").encode("utf-8") + data + f"\r\n--{boundary}--\r\n".encode("ascii")
+            f"Content-Type: {mime}\r\n\r\n").encode() + data + f"\r\n--{boundary}--\r\n".encode("ascii")
     return body, f"multipart/form-data; boundary={boundary}"
 
 
@@ -2123,7 +2127,8 @@ def check_points_command():
     payload = writes[0][2]
     assert payload["storyPoints"] == 3 and payload["lockVersion"] == 2
     raw = payload["description"]["raw"]
-    assert raw.startswith("Texto.\n\n**Puntos por tarea**") and "| #535 A / B | 2 | 67% |" in raw and "| #536 Tarea | 1 | 33% |" in raw
+    assert raw.startswith("Texto.\n\n**Puntos por tarea**")
+    assert "| #535 A / B | 2 | 67% |" in raw and "| #536 Tarea | 1 | 33% |" in raw
 
 
 def check_story_points():
@@ -2210,13 +2215,14 @@ def check_planning_rules():
     closed = {"/api/v3/statuses/7"}
     tasks = [planning_task(1, "Epic", links={"parent": {"href": None}}), planning_task(2, "User story", storyPoints=None),
              planning_task(3, links={"parent": {"href": None}, "assignee": {"href": None}}),
-             planning_task(4, estimatedTime=None, links={"version": {"href": None}}), planning_task(5, status=7, spentTime="PT0S"),
-             planning_task(6)]
+             planning_task(4, estimatedTime=None, links={"version": {"href": None}}),
+             planning_task(5, status=7, spentTime="PT0S"), planning_task(6)]
     problems = {label.split(" (")[0]: [t["id"] for t in found] for label, found in project_problems(tasks, closed).items()}
     assert problems == {"historias sin puntos": [2], "sin padre": [3], "abiertas sin asignar": [3],
                         "abiertas sin horas estimadas": [4], "abiertas sin sprint": [4], "cerradas sin horas registradas": [5]}
-    dated = [planning_task(7, dueDate="2026-10-01"), planning_task(8, dueDate="2026-10-09"), planning_task(9, status=7, dueDate="2026-09-01"),
-             planning_task(10, date="2026-10-02")]  # un hito vencido tambien cuenta
+    # #10 es un hito: un hito vencido tambien cuenta.
+    dated = [planning_task(7, dueDate="2026-10-01"), planning_task(8, dueDate="2026-10-09"),
+             planning_task(9, status=7, dueDate="2026-09-01"), planning_task(10, date="2026-10-02")]
     assert [t["id"] for t in overdue(dated, closed, "2026-10-09")] == [7, 10]
     days = burndown("2026-10-05", "2026-10-07", 10, {"2026-10-05": 4, "2026-10-04": 99}, "2026-10-06")
     assert days == [("2026-10-05", 6, 10), ("2026-10-06", 6, 5), ("2026-10-07", None, 0)]
@@ -2402,13 +2408,14 @@ def gantt_fixture():
                 **{f"/api/v3/work_packages/{n}": t for n, t in current.items()}}
 
     pages = api()
-    dates = lambda write: (write[1].rsplit("/", 1)[1], write[2].get("startDate") or write[2].get("dueDate"))
+    def dates(write):
+        return write[1].rsplit("/", 1)[1], write[2].get("startDate") or write[2].get("dueDate")
     return task, api, pages, dates
 
 
 def check_gantt_commands():
     """--mover, --relacionar con retraso, --desrelacionar, --manual/--automatica y --gantt."""
-    task, api, pages, dates = gantt_fixture()
+    _, _, pages, dates = gantt_fixture()
     writes, output = [], io.StringIO()
     with fake_api(pages, writes), contextlib.redirect_stdout(output):
         move_task("demo", 20, 2, cascade=True)
@@ -2454,7 +2461,7 @@ def check_gantt_commands():
 
 def check_gantt_cascade():
     """Cascada con tareas automaticas y feriados de GesPro."""
-    task, api, pages, dates = gantt_fixture()
+    task, api, _, dates = gantt_fixture()
     # Una sucesora con programacion automatica la corre GesPro; la que viene despues de ella, si es manual, no.
     auto = task(21, "2026-10-19", "2026-10-21", scheduleManually=False)
     writes = []
@@ -2669,7 +2676,8 @@ def add_commands(group):
     group.add_argument("--puntos", type=int, metavar="ID", help="reparte los puntos de esa historia entre sus tareas")
     group.add_argument("--ver", type=int, metavar="ID", help="todo lo de una tarea: datos, tareas dentro y comentarios")
     group.add_argument("--buscar", metavar="TEXTO", help="tareas con ese texto en el asunto, sin importar tildes")
-    group.add_argument("--revisar", action="store_true", help="tareas sin padre, sin asignar, sin estimado, sin sprint o sin horas")
+    group.add_argument("--revisar", action="store_true",
+                       help="tareas sin padre, sin asignar, sin estimado, sin sprint o sin horas")
     group.add_argument("--atrasadas", action="store_true", help="tareas abiertas con la fecha de termino vencida")
     group.add_argument("--burndown", action="store_true", help="horas que faltan en el sprint, dia a dia")
     group.add_argument("--daily", action="store_true", help="texto del standup con tus horas del dia habil anterior")
@@ -2715,7 +2723,8 @@ def add_options(parser):
                         help="con --relacionar: tipo de relacion (por defecto, relacionada)")
     parser.add_argument("--retraso", type=lag_arg, metavar="DIAS",
                         help="con --relacionar y --como precede o sigue: dias entre una tarea y la otra")
-    parser.add_argument("--dias", type=int, metavar="N", help="con --mover: dias habiles a correr la tarea (negativo, hacia atras)")
+    parser.add_argument("--dias", type=int, metavar="N",
+                        help="con --mover: dias habiles a correr la tarea (negativo, hacia atras)")
     parser.add_argument("--cascada", action="store_true", help="con --mover: corre tambien las tareas que la siguen")
     parser.add_argument("--formato", choices=("json", "csv"),
                         help="con --report, --mis-horas, --horas-equipo o --gantt: salida en JSON o CSV")

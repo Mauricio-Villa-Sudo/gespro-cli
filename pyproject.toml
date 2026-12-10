@@ -1,0 +1,10 @@
+# Only the lint settings: gespro.py is a single script and is not packaged (docs/adr/0001-un-solo-archivo.md).
+[tool.ruff]
+target-version = "py39"
+line-length = 130
+
+[tool.ruff.lint]
+# Dates are local on purpose (GesPro has no time zones), so the DTZ rules stay off.
+select = ["E", "F", "W", "B", "UP", "C4", "RUF"]
+# The %-style column tables read better than f-strings, and dict(key=...) keeps keyword bundles short.
+ignore = ["UP031", "C408"]
